@@ -1,4 +1,6 @@
+import inspect
 import time
+from functools import lru_cache
 from typing import Type, Any, Iterator
 
 import requests
@@ -58,6 +60,69 @@ class AmoCrmCompaniesMoreThanOne(Exception):
     amocrm error when found companies > 1
     """
 
+def normalize_custom_fields(raw):
+    """
+    Нормализуем всё что приходит из API и с подготовленного
+    словаря под один контракт - get_field
+    """
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return {
+            name: dict(value) if isinstance(value, dict) else {'value': value}
+            for name, value in raw.items()
+        }
+    if not isinstance(raw, list):
+        raise ValueError('custom_fields_values must be a list, dictionary or null')
+    result = {}
+    for field in raw:
+        if not isinstance(field, dict) or not field.get('field_name'):
+            raise ValueError('A custom field must contain field_name')
+        values = field.get('values') or []
+        if not isinstance(values, list) or (values and not isinstance(values[0], dict)):
+            raise ValueError('Custom field values must be a list of dictionaries')
+        result[field['field_name']] = {
+            'id': field.get('field_id'),
+            'value': values[0].get('value') if values else field.get('value'),
+        }
+    return result
+
+
+@lru_cache(maxsize=None)
+def _constructor_parameters(entity_cls):
+    return inspect.signature(entity_cls).parameters
+
+
+class _EntitySchema:
+    """
+    Минимальный считыватель для
+    существующих классов сущностей, без нового API-клиента
+    """
+
+    def __init__(self, entity_cls, many):
+        self.entity_cls = entity_cls
+        self.many = many
+
+    def load(self, data):
+        if self.many:
+            if not isinstance(data, list):
+                raise ValueError('Expected a list of CRM entities')
+            return [self._load_one(item) for item in data]
+        return self._load_one(data)
+
+    def _load_one(self, item):
+        if not isinstance(item, dict):
+            raise ValueError('A CRM entity must be a dictionary')
+        arguments = {}
+        for name, parameter in _constructor_parameters(self.entity_cls).items():
+            if name in item:
+                arguments[name] = item[name]
+            elif parameter.default is inspect.Parameter.empty:
+                arguments[name] = None
+        entity = self.entity_cls(**arguments)
+        entity._api_value = dict(item)
+        return entity
+
 
 class BaseEntity:
     """
@@ -69,6 +134,18 @@ class BaseEntity:
     custom_fields_values = None
     PATCH_FIELDS = None
 
+    @classmethod
+    def get_schema(cls, many=False):
+        return _EntitySchema(cls, many)
+
+    def as_dict(self):
+        if hasattr(self, '_api_value'):
+            return dict(self._api_value)
+        return {
+            name: getattr(self, name)
+            for name in _constructor_parameters(type(self))
+        }
+
     def __str__(self):
         return f"<{type(self).__name__}: {self.name}, {self.id}>"
 
@@ -76,9 +153,13 @@ class BaseEntity:
         return str(self)
 
     def get_field(self, field_name):
-        return self.custom_fields_values.get(field_name, {}).get('value')
+        if not isinstance(self.custom_fields_values, dict):
+            self.custom_fields_values = normalize_custom_fields(self.custom_fields_values)
+        return (self.custom_fields_values.get(field_name) or {}).get('value')
 
     def set_field(self, field_name, field_value, field_id=None):
+        if not isinstance(self.custom_fields_values, dict):
+            self.custom_fields_values = normalize_custom_fields(self.custom_fields_values)
         custom_field = self.custom_fields_values.get(field_name)
         if custom_field is None:
             if field_id is None:
@@ -142,7 +223,7 @@ class Customer(BaseEntity):
         self.purchases_count = purchases_count
         self.average_check = average_check
         self.account_id = account_id
-        self.custom_fields_values = custom_fields_values
+        self.custom_fields_values = normalize_custom_fields(custom_fields_values)
         self._embedded = _embedded
 
         self.companies = []
@@ -200,13 +281,16 @@ class Lead(BaseEntity):
         self.is_deleted = is_deleted
         self.score = score
         self.account_id = account_id
-        self.custom_fields_values = custom_fields_values
+        self.custom_fields_values = normalize_custom_fields(custom_fields_values)
         self._embedded = _embedded
         self.tags = []
         self.contacts = []
         self.companies = []
         if not _embedded:
             return
+        self.contacts = _embedded.get(CONTACTS) or []
+        self.companies = _embedded.get(COMPANIES) or []
+        self.tags = _embedded.get(TAGS) or []
 
 
 def amocrm_get(obj_cls: Type[BaseEntity],
