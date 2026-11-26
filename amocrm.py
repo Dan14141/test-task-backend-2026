@@ -345,10 +345,10 @@ def amocrm_get(obj_cls: Type[BaseEntity],
                                       f" Неожиданная AMOCRM ошибка {e} ") from e
         except AmoCrmNoConten:
             break
+        if not isinstance(json_data, dict):
+            raise AmoCrmError('Expected a JSON object from CRM')
         if json_data is not None:
-            counter = 0
             for entity in schema.load(json_data['_embedded'][entity_name]):
-                counter += 1
                 skip_entity = False
                 if custom_filter:
                     # if custom filter is not None then check custom field,
@@ -367,11 +367,17 @@ def amocrm_get(obj_cls: Type[BaseEntity],
             # condition to stop while loop
             if page:
                 break
-            if counter < limit:
+            links = json_data.get('_links') or {}
+            if not isinstance(links, dict):
+                raise AmoCrmError('Invalid CRM pagination links')
+            next_link = links.get('next')
+            if next_link is None:
                 break
+            if not isinstance(next_link, dict) or not next_link.get('href'):
+                raise AmoCrmError('Invalid CRM next-page link')
             time.sleep(1)
             # reset url and params for page iteration
-            url = json_data['_links']['next']['href']
+            url = next_link['href']
             params = {}
 
 
