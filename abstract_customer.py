@@ -147,6 +147,7 @@ def create_or_update_lead(abc_customer: Optional[AbstractCustomer], amo_lead: Le
     db.session.commit()
     return abc_customer
 
+
 CRM_FIELDS = ('amo_customers', 'amo_leads', 'amo_contacts', 'amo_companies')
 SEARCH_FIELDS = CRM_FIELDS[:2]
 JSON_FIELDS = CRM_FIELDS + ('send_methods',)
@@ -203,3 +204,100 @@ def _batches(rows, size):
         byte_count += row_bytes
     if batch:
         yield batch
+
+
+class CustomerSync:
+    """
+    Снимок БД на один проход: сопоставление и очистка до любых SQL-записей.
+    Ключи кэша не зависят от ID в БД; документы хранятся словарями по CRM ID,
+    поэтому добавление многих сделок в один агрегат не пересобирает массив
+    """
+
+    def __init__(self, rows=()):
+        self.records = {}
+        self.by_id = {field: {} for field in SEARCH_FIELDS}
+        self.by_login = {field: defaultdict(Counter) for field in SEARCH_FIELDS}
+        self.seen = {}
+        self.changed = set()
+        self.deleted = set()
+        self._next_key = 1
+        for row in rows:
+            self._new_record(dict(row))
+
+    def _new_record(self, row=None):
+        key = self._next_key
+        self._next_key += 1
+        raw = row if row is not None else {}
+        record = {'id': raw.get('id'), 'send_methods': raw.get('send_methods'), '_empty': {}}
+        for field in CRM_FIELDS:
+            items = raw.get(field)
+            if items is not None and not isinstance(items, list):
+                raise ValueError(f'{field} must be an array or null')
+            record[field] = {_document_id(item): item for item in items or []}
+            record['_empty'][field] = None if items is None else []
+        self.records[key] = record
+        for field in SEARCH_FIELDS:
+            for document in record[field].values():
+                self._index(key, field, document)
+        if row is None:
+            self.changed.add(key)
+        return key
+
+
+    def _index(self, key, field, document):
+        entity_id = _document_id(document)
+        previous_key = self.by_id[field].get(entity_id)
+        if previous_key is not None and previous_key != key:
+            raise ValueError(f'Duplicate CRM id {entity_id} in different {field} aggregates')
+        self.by_id[field][entity_id] = key
+        login = document['general'].get('login')
+        if login:
+            self.by_login[field][login][key] += 1
+
+    def _unindex(self, key, field, document):
+        self.by_id[field].pop(document['general']['id'], None)
+        login = document['general'].get('login')
+        if login:
+            counts = self.by_login[field][login]
+            counts[key] -= 1
+            if counts[key] == 0:
+                del counts[key]
+            if not counts:
+                del self.by_login[field][login]
+
+    def _unique_login(self, field, login):
+        matches = self.by_login[field].get(login, {})
+        if len(matches) == 1:
+            return next(iter(matches))
+        if len(matches) > 1:
+            logger.warning('Ambiguous login %r in %s', login, field)
+        return None
+
+
+    def _put(self, key, field, document):
+        entity_id = _document_id(document)
+        record = self.records[key]
+        previous = record[field].get(entity_id)
+        if previous == document:
+            return
+        if field in SEARCH_FIELDS:
+            if previous is not None:
+                self._unindex(key, field, previous)
+            self._index(key, field, document)
+        record[field][entity_id] = document
+        record['_empty'][field] = []
+        self.changed.add(key)
+
+    def _mark_seen(self, key, field, entity_id):
+        if key not in self.seen:
+            self.seen[key] = {name: set() for name in CRM_FIELDS}
+        self.seen[key][field].add(entity_id)
+
+    def _collect_links(self, key, entity):
+        for field, attribute in (('amo_contacts', 'contacts'), ('amo_companies', 'companies')):
+            for raw in getattr(entity, attribute, None) or []:
+                document = _nested_document(raw)
+                entity_id = _document_id(document)
+                merged = _merge_nested(self.records[key][field].get(entity_id), document)
+                self._put(key, field, merged)
+                self._mark_seen(key, field, entity_id)
