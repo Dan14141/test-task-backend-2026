@@ -301,3 +301,144 @@ class CustomerSync:
                 merged = _merge_nested(self.records[key][field].get(entity_id), document)
                 self._put(key, field, merged)
                 self._mark_seen(key, field, entity_id)
+
+
+    def save_customer(self, customer):
+        login = customer.get_field('Логин')
+        if not login:
+            return None
+        key = self.by_id['amo_customers'].get(customer.id)
+        if key is None:
+            key = self._unique_login('amo_leads', login)
+        if key is None:
+            key = self._new_record()
+        document = get_customer_json(customer)
+        self._put(key, 'amo_customers', document)
+        self._mark_seen(key, 'amo_customers', customer.id)
+        self._collect_links(key, customer)
+        return key
+
+    def save_lead(self, lead):
+        by_id = self.by_id['amo_leads'].get(lead.id)
+        login = lead.get_field('Логин')
+        by_login = self._unique_login('amo_customers', login) if login else None
+        key = by_id if by_id is not None else by_login
+        if key is None:
+            key = self._new_record()
+        if by_id is not None and by_login is not None and by_id != by_login:
+            self._merge(by_id, by_login)
+        self._put(key, 'amo_leads', get_lead_json(lead))
+        self._mark_seen(key, 'amo_leads', lead.id)
+        self._collect_links(key, lead)
+        return key
+
+    def _merge(self, winner, loser):
+        source = self.records[loser]
+        target = self.records[winner]
+        for field in CRM_FIELDS:
+            for document in source[field].values():
+                if field in SEARCH_FIELDS:
+                    self._unindex(loser, field, document)
+                else:
+                    document = _merge_nested(target[field].get(_document_id(document)), document)
+                self._put(winner, field, document)
+        if source['send_methods']:
+            methods = {
+                (item.get('type'), item.get('value')): item
+                for item in target['send_methods'] or []
+            }
+            for item in source['send_methods']:
+                methods.setdefault((item.get('type'), item.get('value')), item)
+            target['send_methods'] = list(methods.values())
+            self.changed.add(winner)
+        if loser in self.seen:
+            for field, ids in self.seen[loser].items():
+                for entity_id in ids:
+                    self._mark_seen(winner, field, entity_id)
+        self._discard(loser)
+
+    def _discard(self, key):
+        record = self.records.pop(key)
+        if record['id'] is not None:
+            self.deleted.add(record['id'])
+        self.changed.discard(key)
+        self.seen.pop(key, None)
+
+    def cleanup(self):
+        for key, record in list(self.records.items()):
+            seen = self.seen.get(key, {})
+            for field in CRM_FIELDS:
+                for entity_id, document in list(record[field].items()):
+                    name = document['general'].get('name') or ''
+                    if entity_id not in seen.get(field, ()) or 'удалить' in name.casefold():
+                        if field in SEARCH_FIELDS:
+                            self._unindex(key, field, document)
+                        del record[field][entity_id]
+                        record['_empty'][field] = []
+                        self.changed.add(key)
+            if not record['amo_customers'] and not record['amo_leads']:
+                self._discard(key)
+
+
+    def _rows(self, keys):
+        for key in keys:
+            record = self.records[key]
+            row = {'id': record['id'], 'send_methods': record['send_methods']}
+            for field in CRM_FIELDS:
+                row[field] = list(record[field].values()) if record[field] else record['_empty'][field]
+            yield row
+
+    def persist(self, session, batch_size=1000):
+        table = AbstractCustomer.__table__
+        new_keys = [key for key, record in self.records.items() if record['id'] is None]
+        if new_keys:
+            new_ids = list(session.scalars(
+                text("SELECT nextval(pg_get_serial_sequence('abstract_customer', 'id')) "
+                     "FROM generate_series(1, :count)"),
+                {'count': len(new_keys)},
+            ))
+            if len(new_ids) != len(new_keys):
+                raise RuntimeError('PostgreSQL did not return all new aggregate IDs')
+            for key, new_id in zip(new_keys, new_ids):
+                self.records[key]['id'] = new_id
+            for batch in _batches(self._rows(new_keys), batch_size):
+                # Явный NULL нужен, чтобы незаполненные JSONB-колонки оставались совместимыми со старыми INSERT
+                payloads = [
+                    {name: null() if value is None else value for name, value in row.items()}
+                    for row in batch
+                ]
+                session.execute(insert(table).values(payloads))
+
+            update_keys = sorted(self.changed - set(new_keys))
+            for batch in _batches(self._rows(update_keys), batch_size):
+                incoming = values(
+                    column('id', table.c.id.type),
+                    *(column(field, JSONB(none_as_null=True)) for field in JSON_FIELDS),
+                    name='incoming',
+                ).data([
+                    (row['id'], *(row[field] for field in JSON_FIELDS))
+                    for row in batch
+                ])
+                # Если в колонке VALUES только NULL, PostgreSQL определяет её тип как text
+                assignments = {field: incoming.c[field].cast(JSONB) for field in JSON_FIELDS}
+                assignments['updated_at'] = func.now()
+                result = session.execute(
+                    update(table)
+                    .where(table.c.id == incoming.c.id)
+                    .values(assignments)
+                )
+                if result.rowcount != len(batch):
+                    raise RuntimeError('An aggregate changed or disappeared during synchronization')
+            if self.deleted:
+                session.execute(
+                    text('DELETE FROM abstract_customer WHERE id = ANY(CAST(:ids AS bigint[]))'),
+                    {'ids': list(self.deleted)},
+                )
+
+    def load_sync(session):
+        table = AbstractCustomer.__table__
+        result = session.execute(select(table.c.id, *(table.c[field] for field in JSON_FIELDS)))
+        try:
+            return CustomerSync(result.mappings())
+        finally:
+            result.close()
