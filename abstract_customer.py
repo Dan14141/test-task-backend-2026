@@ -409,36 +409,36 @@ class CustomerSync:
                 ]
                 session.execute(insert(table).values(payloads))
 
-            update_keys = sorted(self.changed - set(new_keys))
-            for batch in _batches(self._rows(update_keys), batch_size):
-                incoming = values(
-                    column('id', table.c.id.type),
-                    *(column(field, JSONB(none_as_null=True)) for field in JSON_FIELDS),
-                    name='incoming',
-                ).data([
-                    (row['id'], *(row[field] for field in JSON_FIELDS))
-                    for row in batch
-                ])
-                # Если в колонке VALUES только NULL, PostgreSQL определяет её тип как text
-                assignments = {field: incoming.c[field].cast(JSONB) for field in JSON_FIELDS}
-                assignments['updated_at'] = func.now()
-                result = session.execute(
-                    update(table)
-                    .where(table.c.id == incoming.c.id)
-                    .values(assignments)
-                )
-                if result.rowcount != len(batch):
-                    raise RuntimeError('An aggregate changed or disappeared during synchronization')
-            if self.deleted:
-                session.execute(
-                    text('DELETE FROM abstract_customer WHERE id = ANY(CAST(:ids AS bigint[]))'),
-                    {'ids': list(self.deleted)},
-                )
+        update_keys = sorted(self.changed - set(new_keys))
+        for batch in _batches(self._rows(update_keys), batch_size):
+            incoming = values(
+                column('id', table.c.id.type),
+                *(column(field, JSONB(none_as_null=True)) for field in JSON_FIELDS),
+                name='incoming',
+            ).data([
+                (row['id'], *(row[field] for field in JSON_FIELDS))
+                for row in batch
+            ])
+            # Если в колонке VALUES только NULL, PostgreSQL определяет её тип как text
+            assignments = {field: incoming.c[field].cast(JSONB) for field in JSON_FIELDS}
+            assignments['updated_at'] = func.now()
+            result = session.execute(
+                update(table)
+                .where(table.c.id == incoming.c.id)
+                .values(assignments)
+            )
+            if result.rowcount != len(batch):
+                raise RuntimeError('An aggregate changed or disappeared during synchronization')
+        if self.deleted:
+            session.execute(
+                text('DELETE FROM abstract_customer WHERE id = ANY(CAST(:ids AS bigint[]))'),
+                {'ids': list(self.deleted)},
+            )
 
-    def load_sync(session):
-        table = AbstractCustomer.__table__
-        result = session.execute(select(table.c.id, *(table.c[field] for field in JSON_FIELDS)))
-        try:
-            return CustomerSync(result.mappings())
-        finally:
-            result.close()
+def load_sync(session):
+    table = AbstractCustomer.__table__
+    result = session.execute(select(table.c.id, *(table.c[field] for field in JSON_FIELDS)))
+    try:
+        return CustomerSync(result.mappings())
+    finally:
+        result.close()
