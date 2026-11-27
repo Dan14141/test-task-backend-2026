@@ -311,6 +311,18 @@ class CrmInputTest(unittest.TestCase):
             with self.assertRaises(AmoCrmError):
                 list(amocrm_get(Lead))
 
+    def test_pagination_links_must_be_an_object_when_present(self):
+        embedded = {'leads': [{'id': 10}]}
+        for invalid in ([], None, False, 0, ''):
+            with self.subTest(links=invalid):
+                response = self.response({'_embedded': embedded, '_links': invalid})
+                with patch('amocrm.requests.get', return_value=response):
+                    with self.assertRaisesRegex(AmoCrmError, 'Invalid CRM pagination links'):
+                        list(amocrm_get(Lead))
+
+        last = self.response({'_embedded': embedded, '_links': {}})
+        with patch('amocrm.requests.get', return_value=last):
+            self.assertEqual([item.id for item in amocrm_get(Lead)], [10])
 
 if __name__ == '__main__':
     unittest.main()

@@ -367,7 +367,7 @@ def amocrm_get(obj_cls: Type[BaseEntity],
             # condition to stop while loop
             if page:
                 break
-            links = json_data.get('_links') or {}
+            links = json_data.get('_links', {})
             if not isinstance(links, dict):
                 raise AmoCrmError('Invalid CRM pagination links')
             next_link = links.get('next')

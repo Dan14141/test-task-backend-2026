@@ -290,6 +290,23 @@ class PostgresSyncTest(unittest.TestCase):
         self.assertIsNotNone(updated['updated_at'])
         self.assertEqual(db.session.scalar(select(table.c.id).where(table.c.amo_contacts.is_(None))), first['id'])
 
+    def test_invalid_pagination_preserves_database(self):
+        from amocrm import AmoCrmError
+        from tests.test_sync import CrmInputTest
+
+        self.seed(leads=[lead(10, name='Original')])
+        self.seed(leads=[lead(11)])
+        before = self.rows()
+        first = CrmInputTest.response({
+            '_embedded': {'leads': [{'id': 10, 'name': 'Changed'}]},
+            '_links': {'next': {'href': 'https://crm.test/page2'}},
+        })
+        broken = CrmInputTest.response({'_embedded': {'leads': []}, '_links': []})
+        with patch('amocrm.requests.get', side_effect=[first, broken]), patch('amocrm.time.sleep'):
+            with self.assertLogs('main', level='ERROR'):
+                with self.assertRaisesRegex(AmoCrmError, 'Invalid CRM pagination links'):
+                    collect_leads_customers(customers=[])
+        self.assertEqual(self.rows(), before)
 
 if __name__ == '__main__':
     unittest.main()
